@@ -1,0 +1,207 @@
+import {
+  days,
+  hours,
+  meals,
+  type PlannerData,
+  type MealOption,
+  type Preferences,
+  type MessMeal,
+} from "./model.js"
+
+const india = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Kolkata",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+})
+export function campusTime(now: Date) {
+  const p = Object.fromEntries(india.formatToParts(now).map((t) => [t.type, t.value]))
+  return {
+    date: [p.year, p.month, p.day].join("-"),
+    minutes: Number(p.hour) * 60 + Number(p.minute),
+  }
+}
+
+export const splitDishes = (s: string) =>
+  s
+    .split(/[,;\n]/)
+    .map((d) => d.trim())
+    .filter(Boolean)
+const clean = (s: string) =>
+  s
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{M}\d]+/gu, " ")
+    .trim()
+const contains = (s: string, word: string) =>
+  !!clean(word) && (" " + clean(s) + " ").includes(" " + clean(word) + " ")
+const meat =
+  /\b(chicken|meat|mutton|non veg|fish|prawn|egg[s]?|pork|beef|lamb|keema|seafood|omelette)\b/
+const dairy = /\b(paneer|ghee|cream|malai|raita|milk|lassi|curd|yogh?urt|cheese|butter)\b/
+export const protein = (s: string) =>
+  /\b(rajma|chana|chole|paneer|soya|tofu|chicken|dal|egg[s]?|fish|lentils|chickpeas)\b/.test(
+    clean(s),
+  )
+
+export function eligible(item: MealOption, p: Preferences, budget: number) {
+  const name = clean(item.name)
+  if (p.diet !== "No restriction" && (item.veg !== true || meat.test(name))) return false
+  if (p.diet === "Vegan" && (!item.vegan || dairy.test(name))) return false
+  return (
+    item.price > 0 && item.price + p.buffer <= budget && !p.dislikes.some((d) => contains(name, d))
+  )
+}
+
+export function rank(
+  options: MealOption[],
+  p: Preferences,
+  budget: number,
+  ratings: Map<string, number>,
+  meal?: MessMeal["meal"],
+) {
+  const score = (item: MealOption) => {
+    const total = item.price + p.buffer
+    const fast = p.pack === "Exam Week"
+    const light =
+      (meal === "Breakfast" || meal === "Snacks") &&
+      /\b(dosa|poha|sandwich|roll|idli|upma|paratha|toast)\b/.test(clean(item.name))
+    return (
+      (ratings.get(item.id) ?? 0) * 500 +
+      (p.target && total > p.target ? -200 : 0) +
+      (light ? 20 : 0) +
+      (protein(item.name) && p.pack === "High-Protein" ? 100 : 0) +
+      (item.rating ?? 3) * 10 -
+      (item.eta ?? 45) * (fast ? 3 : 0.2) -
+      total / 1000 -
+      (item.distance ?? 0)
+    )
+  }
+  return options
+    .filter((item) => eligible(item, p, budget) && ratings.get(item.id) !== -1)
+    .sort((a, b) => score(b) - score(a) || a.price - b.price || a.id.localeCompare(b.id))
+}
+
+export function conflict(row: MessMeal, p: Preferences, priorSkips: number) {
+  const dish = row.dishes.join(", ")
+  const normalized = clean(dish)
+  const disliked = p.dislikes.find((d) => contains(dish, d))
+  const dietConflict =
+    p.diet !== "No restriction" &&
+    (meat.test(normalized) || (p.diet === "Vegan" && dairy.test(normalized)))
+  const weak = p.dislikes.find((d) =>
+    clean(d)
+      .split(" ")
+      .some((part) => part.length >= 4 && contains(dish, part)),
+  )
+  if (dietConflict)
+    return { priority: 3, reason: "May conflict with your " + p.diet.toLowerCase() + " diet." }
+  if (!disliked && !weak) return
+  if (priorSkips)
+    return {
+      priority: priorSkips > 1 ? 1 : 2,
+      reason: "You chose the mess last time despite " + (disliked ?? weak) + ".",
+    }
+  if (disliked) return { priority: 3, reason: disliked + " is on your dislikes list." }
+  return { priority: 2, reason: "Similar to " + weak + ", a dish you dislike." }
+}
+
+export interface Occasion extends MessMeal {
+  slot: string
+  date: string
+  reason: string
+  priority: number
+  pick?: MealOption
+}
+
+export function ledger({ profile, history }: PlannerData) {
+  const done = new Set<string>()
+  const skips = new Map<string, number>()
+  const ratings = new Map<string, number>()
+  let spent = profile.prior
+  for (const event of history) {
+    if (event.kind === "rating") {
+      ratings.set(event.id, event.value)
+      continue
+    }
+    if (done.has(event.slot)) continue
+    done.add(event.slot)
+    if (event.kind === "spend") spent += event.amount
+    else skips.set(event.dish, (skips.get(event.dish) ?? 0) + 1)
+  }
+  return { done, skips, ratings, spent, remaining: profile.budget - spent }
+}
+
+export function plan(data: PlannerData, options: MealOption[], now: Date, account = ledger(data)) {
+  const { profile, menu } = data
+  const { spent, remaining, done, skips, ratings } = account
+  const clock = campusTime(now)
+  const byMeal = new Map(
+    meals.map((meal) => [meal, rank(options, profile, remaining, ratings, meal)]),
+  )
+  const rows = new Map(
+    menu
+      .filter((row) => row.dishes.length && !row.needs_review)
+      .map((row) => [row.day + row.meal, row]),
+  )
+  const occasions: Occasion[] = []
+  const cursor = new Date(clock.date + "T00:00:00Z")
+  const month = cursor.getUTCMonth()
+  while (cursor.getUTCMonth() === month) {
+    const date = cursor.toISOString().slice(0, 10)
+    const day = days[(cursor.getUTCDay() + 6) % 7]!
+    for (const meal of meals) {
+      const slot = date + "-" + meal
+      if (done.has(slot) || (date === clock.date && hours[meal] * 60 <= clock.minutes)) continue
+      const row = rows.get(day + meal)
+      if (!row) continue
+      const match = conflict(row, profile, skips.get(row.dishes.join(", ")) ?? 0)
+      if (match) occasions.push({ ...row, ...match, date, slot })
+    }
+    cursor.setUTCDate(cursor.getUTCDate() + 1)
+  }
+  let planned = 0
+  let funded = 0
+  const start = Number(clock.date.slice(-2))
+  for (const priority of [3, 2, 1]) {
+    const weeks = Map.groupBy(
+      occasions.filter((o) => o.priority === priority),
+      (o) => Math.floor((Number(o.date.slice(-2)) - start) / 7),
+    )
+    const groups = [...weeks.values()]
+    const count = Math.max(0, ...groups.map((group) => group.length))
+    for (let i = 0; i < count; i++) {
+      for (const group of groups) {
+        const occurrence = group[i]
+        if (!occurrence) continue
+        const fits = byMeal
+          .get(occurrence.meal)!
+          .filter((item) => item.price + profile.buffer <= remaining - planned)
+        if (!fits.length) continue
+        const pick = fits[funded % Math.min(3, fits.length)]!
+        occurrence.pick = pick
+        planned += pick.price + profile.buffer
+        funded++
+      }
+    }
+  }
+  const alternatives = (o?: Occasion) => {
+    if (!o) return []
+    const best = byMeal.get(o.meal)!.slice(0, 3)
+    if (o.pick && !best.includes(o.pick)) return [o.pick, ...best.slice(0, 2)]
+    return best
+  }
+  return {
+    spent,
+    remaining,
+    planned,
+    free: remaining - planned,
+    funded,
+    occasions,
+    ratings,
+    alternatives,
+  }
+}
+export type Plan = ReturnType<typeof plan>

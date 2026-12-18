@@ -1,0 +1,120 @@
+import { test } from "node:test"
+import assert from "node:assert/strict"
+import { campusTime, conflict, eligible, plan, rank } from "../shared/planner.js"
+import { days, paise, type MealOption, type PlannerData } from "../shared/model.js"
+import { parseMenu } from "../server/vision.js"
+
+const data: PlannerData = {
+  month: "2026-12",
+  revision: 0,
+  history: [],
+  profile: {
+    name: "Student",
+    location: "Campus",
+    budget: 50000,
+    prior: 10000,
+    buffer: 1000,
+    diet: "Vegetarian",
+    pack: "Balanced",
+    target: 15000,
+    dislikes: ["Lauki", "Paneer Masala"],
+  },
+  menu: days.map((day) => ({ day, meal: "Lunch", dishes: ["Lauki", "Dal"], needs_review: false })),
+}
+const now = new Date("2026-12-05T02:00:00Z")
+const meal: MealOption = {
+  id: "1",
+  name: "Thali",
+  restaurant: "Cafe",
+  price: 9000,
+  veg: true,
+  eta: 20,
+  rating: 5,
+}
+test("money stays exact down to one paise", () => {
+  assert.equal(paise("99.09"), 9909)
+  assert.equal(paise("0.1"), 10)
+  for (const invalid of ["-1", "1e3", "1.234", "", "Infinity", "1000001"])
+    assert(Number.isNaN(paise(invalid)))
+})
+test("one allocation per week precedes a second and never exceeds the remaining cap", () => {
+  const result = plan(data, [meal], now)
+  assert.deepEqual(
+    result.occasions.filter((o) => o.pick).map((o) => o.date),
+    ["2026-12-05", "2026-12-12", "2026-12-19", "2026-12-26"],
+  )
+  assert.equal(result.planned, 40000)
+  for (let budget = 0; budget < 140000; budget += 1149) {
+    const p = plan(
+      { ...data, profile: { ...data.profile, budget } },
+      [meal, { ...meal, price: 10909 }],
+      now,
+    )
+    assert(p.planned <= Math.max(0, p.remaining))
+    assert.equal(p.free, budget - p.spent - p.planned)
+    assert.equal(
+      p.planned,
+      p.occasions.reduce((s, o) => s + (o.pick ? o.pick.price + data.profile.buffer : 0), 0),
+    )
+  }
+})
+test("past meals, incomplete extractions and repeated purchases cannot receive allocations", () => {
+  const spend = { kind: "spend", slot: "2026-12-05-Lunch", amount: 9393, dish: "Thali" } as const
+  const p = plan({ ...data, history: [spend, spend] }, [meal], now)
+  assert.equal(p.spent, 19393)
+  assert.equal(p.occasions[0]?.date, "2026-12-06")
+  assert.equal(
+    plan({ ...data, menu: data.menu.map((m) => ({ ...m, needs_review: true })) }, [meal], now)
+      .occasions.length,
+    0,
+  )
+  assert.equal(plan(data, [meal], new Date("2026-12-31T10:00:00Z")).occasions.length, 0)
+  assert.equal(campusTime(new Date("2026-12-31T18:30:00Z")).date, "2027-01-01")
+})
+test("explicit preferences, dietary exclusions and feedback change priorities", () => {
+  const row = data.menu[0]!
+  assert.equal(conflict(row, data.profile, 0)?.priority, 3)
+  assert.equal(conflict(row, data.profile, 1)?.priority, 2)
+  assert.equal(conflict({ ...row, dishes: ["Paneer curry"] }, data.profile, 0)?.priority, 2)
+  assert.equal(conflict({ ...row, dishes: ["Fish"] }, data.profile, 2)?.priority, 3)
+  for (const item of [
+    { ...meal, veg: undefined },
+    { ...meal, name: "Chicken" },
+    { ...meal, name: "Lauki fry" },
+  ])
+    assert(!eligible(item, data.profile, 99999))
+  assert(!eligible(meal, { ...data.profile, diet: "Vegan" }, 99999))
+  const dishes = [
+    meal,
+    { ...meal, id: "2", name: "Roll", rating: 4, eta: 9 },
+    { ...meal, id: "3", name: "Dal", rating: 4 },
+  ]
+  const ranked = (pack: PlannerData["profile"]["pack"]) =>
+    rank(dishes, { ...data.profile, pack }, 20000, new Map())[0]?.name
+  assert.equal(ranked("Balanced"), "Thali")
+  assert.equal(ranked("Exam Week"), "Roll")
+  assert.equal(ranked("High-Protein"), "Dal")
+  assert.deepEqual(
+    rank(
+      dishes,
+      data.profile,
+      20000,
+      new Map([
+        ["1", -1],
+        ["3", 1],
+      ]),
+    ).map((i) => i.id),
+    ["3", "2"],
+  )
+})
+test("Gemini output requires valid unique meals and flags empty cells", () => {
+  const response = (rows: unknown) => ({
+    steps: [{ type: "model_output", content: [{ type: "text", text: JSON.stringify(rows) }] }],
+  })
+  assert.throws(() => parseMenu(response([])))
+  assert.throws(() => parseMenu(response([data.menu[0], data.menu[0]])))
+  assert.equal(
+    parseMenu(response([data.menu[0], { ...data.menu[1], dishes: [] }]))[1]?.needs_review,
+    true,
+  )
+})
