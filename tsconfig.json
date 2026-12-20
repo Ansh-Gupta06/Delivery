@@ -10,8 +10,7 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
     "noUncheckedIndexedAccess": true,
-    "verbatimModuleSyntax": true,
-    "types": ["node", "vite/client"]
+    "verbatimModuleSyntax": true
   },
   "include": ["api", "client", "server", "shared", "tests", "*.ts"]
 }
