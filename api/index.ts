@@ -19,7 +19,17 @@ function getApp() {
   return ready
 }
 
+function restoreApiUrl(rawUrl: string | undefined): string {
+  const url = new URL(rawUrl ?? "/api/index", "http://localhost")
+  const paths = url.searchParams.getAll("__path")
+  if (!paths.length) return rawUrl ?? "/api/index"
+  url.searchParams.delete("__path")
+  const qs = url.searchParams.toString()
+  return "/api/" + paths.join("/") + (qs ? "?" + qs : "")
+}
+
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
+  req.url = restoreApiUrl(req.url)
   const app = await getApp()
   app.server.emit("request", req, res)
 }
