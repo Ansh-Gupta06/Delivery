@@ -14,7 +14,7 @@
     "test": "node --import tsx --test tests/*.test.ts",
     "pretest:browser": "npm run build",
     "test:browser": "playwright test",
-    "format": "prettier --write client server shared tests *.ts *.json *.html"
+    "format": "prettier --write api client server shared tests *.ts *.json *.html"
   },
   "dependencies": {
     "@fastify/cookie": "11.1.6",

@@ -37,7 +37,18 @@ export const port = z.coerce
   .min(1)
   .max(65535)
   .parse(process.env.PORT ?? 3000)
-export const origin = process.env.APP_ORIGIN ?? "http://localhost:" + port
+
+function resolveOrigin() {
+  if (process.env.APP_ORIGIN) return process.env.APP_ORIGIN
+  if (process.env.VERCEL_ENV === "production" && process.env.VERCEL_PROJECT_PRODUCTION_URL) {
+    return "https://" + process.env.VERCEL_PROJECT_PRODUCTION_URL
+  }
+  if (process.env.VERCEL_BRANCH_URL) return "https://" + process.env.VERCEL_BRANCH_URL
+  if (process.env.VERCEL_URL) return "https://" + process.env.VERCEL_URL
+  return "http://localhost:" + port
+}
+
+export const origin = resolveOrigin()
 const addressRequired = () => {
   throw new Problem(409, "Choose a Swiggy delivery address before continuing.")
 }
@@ -51,6 +62,16 @@ export async function createApp(url = origin) {
   )
     throw new Error("APP_ORIGIN must be an HTTPS origin or http://localhost with the app port.")
   const redirect = url + "/api/swiggy/callback"
+  const allowedOrigins = new Set([url])
+  if (!process.env.APP_ORIGIN && url === origin && process.env.VERCEL === "1") {
+    for (const host of [
+      process.env.VERCEL_URL,
+      process.env.VERCEL_BRANCH_URL,
+      process.env.VERCEL_PROJECT_PRODUCTION_URL,
+    ]) {
+      if (host) allowedOrigins.add("https://" + host)
+    }
+  }
   const cookie = { httpOnly: true, sameSite: "lax", path: "/", secure } as const
   const pending = new Map<string, { verifier: string; state: string; expires: number }>()
   const sessions = new Map<string, Session>()
@@ -100,7 +121,7 @@ export async function createApp(url = origin) {
   app.addHook("onRequest", async (req, reply) => {
     if (!req.url.startsWith("/api/")) return
     reply.header("Cache-Control", "no-store")
-    if (req.method === "POST" && req.headers.origin !== url)
+    if (req.method === "POST" && !allowedOrigins.has(req.headers.origin ?? ""))
       throw new Problem(403, "Open MessSync at " + url + " to continue.")
   })
 
